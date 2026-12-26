@@ -5,6 +5,8 @@
 /maps/mola_grid/
 /maps/task_executor/
 /maps/vehicle_gateway/
+/model/drivers/OrbbecSDK_ROS2/orbbec_camera/examples/multi_camera_synced_verification_tool/multicamera_sync/output/*
+!/model/drivers/OrbbecSDK_ROS2/orbbec_camera/examples/multi_camera_synced_verification_tool/multicamera_sync/output/README.md
 __pycache__/
 *.pyc
 .env
