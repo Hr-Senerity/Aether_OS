@@ -64,16 +64,21 @@ if [[ "$role" == robot_core ]]; then
         options+=(--cmake-clean-cache)
     fi
 fi
-# A moved source directory leaves the old path in this package's Makefile.
-# Reconfigure only the launch helper, without invalidating the MOLA build.
-launch_build="$PWD/build/$role/aether_device_launch"
-cache="$launch_build/CMakeCache.txt"
-if [[ -f "$cache" ]] && grep -Fxq "CMAKE_HOME_DIRECTORY:INTERNAL=$PWD/model/drivers/aether_device_launch" "$cache"; then
-    if [[ -L "$cache" || "$(realpath "$launch_build")" != "$launch_build" ]]; then
-        echo "Refusing symlink in launch helper build path: $cache" >&2
-        exit 2
+# A moved package must reconfigure without invalidating unrelated builds.
+reset_moved_cache() {
+    local package_dir="$PWD/build/$role/$1"
+    local cache="$package_dir/CMakeCache.txt"
+    if [[ -f "$cache" ]] && grep -Fxq "CMAKE_HOME_DIRECTORY:INTERNAL=$PWD/model/$2/$1" "$cache"; then
+        if [[ -L "$cache" || "$(realpath "$package_dir")" != "$package_dir" ]]; then
+            echo "Refusing symlink in $1 build path: $cache" >&2
+            exit 2
+        fi
+        unlink "$cache"
     fi
-    unlink "$cache"
+}
+reset_moved_cache aether_device_launch drivers
+if [[ "$role" == robot_core ]]; then
+    reset_moved_cache aether_mppi_planner planning
 fi
 colcon build "${options[@]}"
 if [[ "$role" == robot_core ]]; then
