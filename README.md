@@ -2,6 +2,23 @@
 
 `future/robot_core` 用于候选版本集成与 Core 单容器开发。部署前用 `git status -sb` 核对当前分支与未提交改动，按[公共硬件表](model/common/aether_device_launch/config/hardware.yaml)选择车型和设备。
 
+## 源码目录
+
+| 路径 | 职责 |
+| --- | --- |
+| [common](model/common/) | 公共硬件表、设备启动、相机接口、NV12 共享池与运动学库 |
+| [drivers](model/drivers/) | 底盘、雷达和相机 SDK。多相机同步工具的[采样数据](model/drivers/OrbbecSDK_ROS2/orbbec_camera/examples/multi_camera_synced_verification_tool/multicamera_sync/output/README.md)仅在本地使用 |
+| [vehicle](model/vehicle/) | 各车型 Sensor Kit、URDF 与安装外参 |
+| [launch](model/launch/) | 车型选型、启动入口、设备及业务参数 |
+| [utils](model/utils/) | [雷达与 IMU 数据处理管线](model/utils/date_adapter/README.md)、Foxglove 调试工具 |
+| [localization](model/localization/) | MOLA 定位、建图与二维栅格 |
+| [planning](model/planning/) | Nav2 子模块和 Smac 全局规划插件 |
+| [control](model/control/) | [Track MPPI](model/control/aether_mppi_planner/README.md)、DWB、导航速度出口与速度仲裁 |
+| [connect](model/connect/) | Task 业务编排与 Gateway 对外通信 |
+| [vision](model/vision/) | 视觉识别与视觉控制 |
+
+MPPI 的 ROS 包名仍为 `aether_mppi_planner`。沿用原车型配置和插件名，增量构建时由 `scripts/build-workspace.sh` 识别旧路径的 CMake 缓存。
+
 ## 从旧版切换
 
 1. 先在旧终端核对车辆停稳、无活动任务、无控制租约。停止 Foxglove，关闭旧版连接管理。在旧检出执行 `sudo bash scripts/start.sh --stop`。查明独立开发容器、旧 USB 和采样服务的归属，再停用原 `zkxs.service` 的开机启动及旧发现、资源采样和 USB 定时器。确认没有旧服务继续占用设备、网口、网关端口或部署锁。不要删除锁文件或直接强停业务。确认旧版退出后，将旧版专用的 `/etc/udev/rules.d/99-zkxs-usb.rules` 备份到规则目录外并停用，防止它覆盖新配置。回退前先撤下新规则并恢复原规则。
