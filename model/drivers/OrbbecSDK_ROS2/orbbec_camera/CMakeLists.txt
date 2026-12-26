@@ -454,7 +454,9 @@ install(TARGETS ${PROJECT_NAME} action_command_component frame_latency start_ben
 install(DIRECTORY include/orbbec_camera DESTINATION include)
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME}/)
 install(DIRECTORY config DESTINATION share/${PROJECT_NAME}/)
-install(DIRECTORY examples DESTINATION share/${PROJECT_NAME}/)
+# Keep the example's input directory but leave local captures out of the image.
+install(DIRECTORY examples DESTINATION share/${PROJECT_NAME}/
+        PATTERN "multicamera_sync/output/*" EXCLUDE)
 install(DIRECTORY SDK/licenses/ DESTINATION share/${PROJECT_NAME}/SDK/licenses)
 install(DIRECTORY ${ORBBEC_INCLUDE_DIR} DESTINATION include)
 install(DIRECTORY ${ORBBEC_LIBS_DIR}/ DESTINATION lib/ FILES_MATCHING PATTERN "*.so*")
