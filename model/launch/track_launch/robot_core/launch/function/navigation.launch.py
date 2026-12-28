@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 from launch import LaunchDescription
@@ -9,6 +10,34 @@ from launch_ros.actions import Node
 from launch_ros.descriptions import ParameterFile
 
 
+def terrain_overrides():
+    if os.environ.get('AETHER_TERRAIN_GRID', '0') != '1':
+        return {}
+    if os.environ.get('AETHER_TERRAIN_ENABLED', '0') != '1':
+        raise ValueError('Terrain costmaps require AETHER_TERRAIN_ENABLED=1')
+    result = {}
+    for grid in ('local_costmap', 'global_costmap'):
+        prefix = f'{grid}.{grid}.ros__parameters.obstacle_layer.'
+        # Both sources use the same aligned scan. Height gating occurs before map TF.
+        settings = {
+            'observation_sources': 'lidar terrain',
+            'lidar.topic': '/perception/nav_clear',
+            'lidar.marking': 'false', 'lidar.clearing': 'true',
+            'lidar.min_obstacle_height': '-10000.0',
+            'lidar.max_obstacle_height': '10000.0',
+            'min_obstacle_height': '-10000.0', 'max_obstacle_height': '10000.0',
+            'terrain.topic': '/perception/nav_marks',
+            'terrain.sensor_frame': 'lidar_link', 'terrain.data_type': 'PointCloud2',
+            'terrain.expected_update_rate': '0.45',
+            'terrain.marking': 'true', 'terrain.clearing': 'false',
+            'terrain.obstacle_max_range': '6.0',
+            'terrain.min_obstacle_height': '-10000.0',
+            'terrain.max_obstacle_height': '10000.0',
+        }
+        result.update({prefix + key: value for key, value in settings.items()})
+    return result
+
+
 def start_navigation(context):
     from nav2_common.launch import RewrittenYaml
 
@@ -17,7 +46,7 @@ def start_navigation(context):
     map_topic = LaunchConfiguration('map_topic').perform(context)
     if not map_topic or (map_file and not Path(map_file).is_file()):
         raise ValueError('Navigation requires a valid map_topic and, if provided, a readable map_file')
-    rewrites = {'map_topic': map_topic}
+    rewrites = {'map_topic': map_topic, **terrain_overrides()}
     planner = LaunchConfiguration('planner').perform(context)
     if planner != 'configured':
         rewrites['planner_server.ros__parameters.GridBased.plugin'] = {

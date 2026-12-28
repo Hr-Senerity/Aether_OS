@@ -251,7 +251,7 @@ class Segment: public rclcpp::Node {
   }
   using Diagnostics=diagnostic_msgs::msg::DiagnosticArray;
   using Clock=std::chrono::steady_clock;
-  rclcpp::Publisher<Cloud>::SharedPtr hazards;
+  rclcpp::Publisher<Cloud>::SharedPtr hazards, traversable, nav_marks, grid_marks, nav_clear;
   rclcpp::Publisher<Diagnostics>::SharedPtr diagnostics;
   rclcpp::TimerBase::SharedPtr timer;
   Clock::time_point progress=Clock::now();
@@ -323,11 +323,41 @@ class Segment: public rclcpp::Node {
     std::vector<bool> steep_fit(nx*ny);
     std::vector<P> pts;
     std::vector<const uint8_t*> raw;
+    Cloud marks;
+    marks.header=m.header;marks.fields=m.fields;marks.point_step=m.point_step;marks.height=1;
+    Cloud rays=marks,grid=marks;
+    const bool send_grid=grid_marks->get_subscription_count()>0;
+    const bool send_rays=nav_clear->get_subscription_count()>0;
+    sensor_msgs::msg::PointField kind;
+    kind.name="grid_role";kind.offset=grid.point_step++;kind.datatype=2;kind.count=1;
+    grid.fields.push_back(kind);
+    // A disconnected floor can terminate a clearing ray only across a
+    // short gap with a measured near-side floor in the same lateral bin.
+    std::map<int,double> near_floor;
+    std::vector<const uint8_t*> far_floor;
+    // Group only lateral fallback returns into narrow longitudinal strips.
+    std::map<int,std::vector<const uint8_t*>> strips;
+    const bool nav=nav_marks->get_subscription_count()>0;
+    // Keep rear, lateral and unclassified returns within the Track body-height band.
+    auto fallback=[&](const P& p,const uint8_t* ptr){
+      if(nav && std::isfinite(p.x) && std::isfinite(p.y) &&
+         p.z>=base+.05 && p.z<=(p.x>0 ? zmax : base+.50)){
+        if(std::abs(p.y)>=w && std::abs(p.y)<6 && p.x>0 && p.x<6)
+          strips[int(std::floor(p.y/.10))].push_back(ptr);
+        else marks.data.insert(marks.data.end(),ptr,ptr+m.point_step);
+      }
+    };
     pts.reserve(size_t(m.width)*m.height);raw.reserve(pts.capacity());
     for(size_t r=0;r<m.height;r++)for(size_t j=0;j<m.width;j++){
       auto ptr=m.data.data()+r*m.row_step+j*m.point_step;
       P p;std::memcpy(&p,ptr,12);
-      if(!(p.x>=xmin && p.x<xmax && p.y>=-w && p.y<w && p.z>=zmin && p.z<=zmax))continue;
+      if(!(p.x>=xmin && p.x<xmax && p.y>=-w && p.y<w && p.z>=zmin && p.z<=zmax)){
+        fallback(p,ptr);
+        if(send_rays && std::isfinite(p.x) && std::isfinite(p.y) &&
+           std::abs(p.z-base)<.025 && std::hypot(p.x,p.y)<6)
+          rays.data.insert(rays.data.end(),ptr,ptr+m.point_step);
+        continue;
+      }
       int i=std::min(nx-1,int((p.x-xmin)/s)),k=std::min(ny-1,int((p.y+w)/s));
       cells[i*ny+k].ids.push_back(pts.size());pts.push_back(p);raw.push_back(ptr);
     }
@@ -601,6 +631,8 @@ class Segment: public rclcpp::Node {
     const uint32_t colors[]={0x27db70,0x278bff,0xff4038,0x9399ab,0xff9900,0xbb55ff,0x20efff,0x00b6ae,0xff459f};
     Cloud risk;
     risk.header=m.header;risk.fields=m.fields;risk.point_step=m.point_step;risk.height=1;
+    Cloud clear=risk;
+    const bool emit_clear=traversable->get_subscription_count()>0;
     risk.data.reserve(pts.size()*m.point_step);
     bool send[9];for(int i=0;i<9;i++)send[i]=pubs[i]->get_subscription_count()>0;
     int counts[9]={};
@@ -677,7 +709,37 @@ class Segment: public rclcpp::Node {
         }
         counts[label]++;
         if(uncertain_edge || label==OBSTACLE || label==STEP || label==STEEP || label==STEEP_DOWN || label==DROP)
+        {
           risk.data.insert(risk.data.end(),raw[j],raw[j]+m.point_step);
+          if(send_grid){
+            grid.data.insert(grid.data.end(),raw[j],raw[j]+m.point_step);
+            grid.data.push_back(label==OBSTACLE && !uncertain_edge && !blocked[id]);
+          }
+          if(nav)marks.data.insert(marks.data.end(),raw[j],raw[j]+m.point_step);
+        }
+        else if(label==UNKNOWN){
+            fallback(p,raw[j]);
+            // A disconnected flat patch may corroborate the far side of a
+            // short sampling gap. It cannot mark or clear any cell by itself.
+            if((send_grid || send_rays) && c.fit && !c.edge && !blocked[id] &&
+               std::hypot(c.a,c.b)<.05 && std::abs(p.z-base)<.015 &&
+               std::abs(c.at(p.x,p.y)-p.z)<.012){
+              if(send_grid){
+                grid.data.insert(grid.data.end(),raw[j],raw[j]+m.point_step);
+                grid.data.push_back(2);
+              }
+              if(send_rays)far_floor.push_back(raw[j]);
+            }
+        }else if(label==GROUND || label==RAMP || label==DOWN){
+          if(emit_clear)clear.data.insert(clear.data.end(),raw[j],raw[j]+m.point_step);
+          if(send_rays && p.z>=base-.05 && p.z<=base+.50){
+            rays.data.insert(rays.data.end(),raw[j],raw[j]+m.point_step);
+            if(std::abs(p.z-base)<.015){
+              auto& x=near_floor[int(std::floor(p.y/.05))];
+              x=std::max(x,double(p.x));
+            }
+          }
+        }
         auto& o=output[label];
         if(send[label])o.data.insert(o.data.end(),raw[j],raw[j]+m.point_step);
         if(!debug)continue;
@@ -785,7 +847,60 @@ class Segment: public rclcpp::Node {
       if(i==9?debug:send[i])pubs[i]->publish(o);
     }
     risk.row_step=risk.data.size();risk.width=risk.row_step/risk.point_step;
+    // Fit each contiguous run of 5 cm minima independently. A vertical
+    // return above a supported road remains an obstacle even in the same bin.
+    for(auto& entry:strips){
+      struct Bin {double x=0,z=1e9; bool road=false;};
+      std::array<Bin,120> bins{};
+      for(auto ptr:entry.second){
+        P p;std::memcpy(&p,ptr,12);
+        auto& b=bins[int(p.x*20.)];
+        if(p.z-base<b.z){b.x=p.x;b.z=p.z-base;}
+      }
+      for(int i=0;i<120;){
+        if(bins[i].z>1){++i;continue;}
+        int begin=i;
+        double xx=0,xz=0;
+        while(i<120 && bins[i].z<=1){
+          xx+=bins[i].x*bins[i].x;xz+=bins[i].x*bins[i].z;++i;
+        }
+        if(i-begin<10 || xx<=0)continue;
+        const double k=xz/xx;
+        if(k<std::tan(cfg["ramp_deg"]*rad) || k>std::tan(cfg["max_slope_deg"]*rad))continue;
+        bool ok=true;
+        for(int j=begin;j<i;j++)if(std::abs(bins[j].z-k*bins[j].x)>.012)ok=false;
+        if(ok)for(int j=begin;j<i;j++)bins[j].road=true;
+      }
+      for(auto ptr:entry.second){
+        P p;std::memcpy(&p,ptr,12);
+        const auto& b=bins[int(p.x*20.)];
+        if(!b.road || p.z-base>b.z+.02)
+          marks.data.insert(marks.data.end(),ptr,ptr+m.point_step);
+      }
+    }
     hazards->publish(risk);
+    if(send_grid){
+      grid.row_step=grid.data.size();grid.width=grid.row_step/grid.point_step;
+      grid_marks->publish(grid);
+    }
+    if(send_rays){
+      for(auto ptr:far_floor){
+        P p;std::memcpy(&p,ptr,12);
+        auto it=near_floor.find(int(std::floor(p.y/.05)));
+        if(it!=near_floor.end() && p.x>it->second && p.x-it->second<=.201)
+          rays.data.insert(rays.data.end(),ptr,ptr+m.point_step);
+      }
+      rays.row_step=rays.data.size();rays.width=rays.row_step/rays.point_step;
+      nav_clear->publish(rays);
+    }
+    if(nav){
+      marks.row_step=marks.data.size();marks.width=marks.row_step/marks.point_step;
+      nav_marks->publish(marks);
+    }
+    if(emit_clear){
+      clear.row_step=clear.data.size();clear.width=clear.row_step/clear.point_step;
+      traversable->publish(clear);
+    }
     if(advanced){
       total=pts.size();unknown=counts[UNKNOWN];latency=ms;
       latest=ns;progress=Clock::now();
@@ -821,6 +936,10 @@ public:
       return r;
     });
     auto qos=rclcpp::SensorDataQoS().keep_last(2);
+    grid_marks=create_publisher<Cloud>("/perception/grid_marks",rclcpp::SensorDataQoS());
+    nav_clear=create_publisher<Cloud>("/perception/nav_clear",rclcpp::SensorDataQoS());
+    nav_marks=create_publisher<Cloud>("/perception/nav_marks",rclcpp::SensorDataQoS());
+    traversable=create_publisher<Cloud>("/perception/traversable_points",rclcpp::SensorDataQoS());
     hazards=create_publisher<Cloud>("/perception/obstacle_points",rclcpp::SensorDataQoS());
     diagnostics=create_publisher<Diagnostics>("/diagnostics",10);
     timer=create_wall_timer(std::chrono::milliseconds(150),[this]{heartbeat();});

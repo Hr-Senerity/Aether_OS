@@ -1,5 +1,7 @@
 aether_mola_grid:
   ros__parameters:
+    # Live mapping only. Do not run a second /map publisher.
+    terrain_input: false
     scan_topic: /lidar_odometry/deskewed_scan_points
     map_topic: /map
     map_frame: map
