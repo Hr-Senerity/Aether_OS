@@ -1,6 +1,7 @@
 #pragma once
 #include <cmath>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <cstddef>
 
@@ -43,7 +44,8 @@ void terrain_cells(const Grid & g, const Limits & limits, const XYZ & origin,
   // Bridge at most three missing 5 cm cells between measured ground endpoints.
   // Only the grid writer may clear a previously observed ordinary object here.
   const std::size_t width = g.width;
-  for (auto i : out.occupied) {floor.erase(i); support.erase(i);}
+  const std::unordered_set<std::size_t> blocked(out.occupied.begin(), out.occupied.end());
+  for (auto i : blocked) {floor.erase(i); support.erase(i);}
   for (auto [start, z] : floor) {
     const auto dx = g.origin_x + (start%width + .5)*g.resolution - origin[0];
     const auto dy = g.origin_y + (start/width + .5)*g.resolution - origin[1];
@@ -54,6 +56,8 @@ void terrain_cells(const Grid & g, const Limits & limits, const XYZ & origin,
         if (backwards && start < stride*n) {break;}
         const auto end = backwards ? start - stride*n : start + stride*n;
         if (stride == 1 && end/width != start/width) {break;}
+        // A current hit occludes everything behind it, even with a far floor sample.
+        if (blocked.count(end)) {break;}
         const auto it = floor.find(end);
         const auto other = support.find(end);
         if (it == floor.end() && other == support.end()) {continue;}

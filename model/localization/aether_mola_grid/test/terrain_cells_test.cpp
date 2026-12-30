@@ -41,5 +41,31 @@ int main()
       return 6;
     }
   }
+  // A current object or terrain hazard between the two endpoints blocks bridging.
+  for (bool vertical : {false, true}) {
+    for (bool reverse : {false, true}) {
+      struct TestGrid {int width=20, height=20; double resolution=.05, origin_x=0, origin_y=0;} grid;
+      const auto point = [vertical](double d) {
+          return vertical ? Point{.025,d,0} : Point{d,.025,0};
+        };
+      const auto eye = point(reverse ? 1.2 : 0.);
+      for (unsigned char role : {0, 1}) {
+        for (int offset : {1, 2, 3}) {
+          std::array<unsigned char, 54> records{};
+          records[26] = role;
+          records[53] = 2;
+          for (size_t risks : {1u, 2u}) {
+            struct Out {std::vector<size_t> free, occupied;} out;
+            std::vector<size_t> gaps;
+            std::vector<Point> points{point(.525+offset*.05), point(reverse ? .525 : .725),
+              point(reverse ? .725 : .525)};
+            aether_mola_grid::terrain_cells(grid, limits, eye, points, risks, out,
+              records.data(), nullptr, nullptr, &gaps);
+            if (!gaps.empty() || out.occupied.size()!=1) {return 7;}
+          }
+        }
+      }
+    }
+  }
   std::puts("PASS risk priority, slope, unknown, empty, removal, bounds, negative coordinates");
 }
