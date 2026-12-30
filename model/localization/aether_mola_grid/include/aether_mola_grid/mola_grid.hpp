@@ -1,4 +1,5 @@
 #pragma once
+#include <map>
 
 #include <chrono>
 #include <condition_variable>
@@ -36,6 +37,7 @@ private:
     int64_t stamp;
     Clock::time_point expires;
     uint64_t epoch;
+    Cloud::ConstSharedPtr clear{};
   };
 
   struct MolaRequest
@@ -46,7 +48,11 @@ private:
     std::string error;
   };
 
-  void on_scan(Cloud::ConstSharedPtr message);
+  void on_scan(Cloud::ConstSharedPtr message, bool clear = false);
+  bool terrain_{false};
+  struct Pair {Cloud::ConstSharedPtr risk, clear;};
+  std::map<int64_t, Pair> pairs_;
+  rclcpp::Subscription<Cloud>::SharedPtr clear_sub_;
   void process_scan();
   void publish_map();
   void publish_locked();
@@ -75,7 +81,7 @@ private:
   int64_t stamp_floor_{0}, last_stamp_{0};
   std::optional<Scan> pending_scan_;
   bool seeded_{false}, frozen_{false}, switching_{false}, dirty_{true}, load_unconfirmed_{false};
-  Cells cells_;
+  Cells cells_, ordinary_;
   builtin_interfaces::msg::Time map_time_;
   std::shared_ptr<MolaRequest> pending_call_;
 

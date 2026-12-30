@@ -1,0 +1,25 @@
+<package format="3">
+  <name>airy_ground_filter</name>
+  <version>0.2.0</version>
+  <description>Aether downstream terrain perception</description>
+  <maintainer email="robot@localhost.local">robot</maintainer>
+  <license>Proprietary</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>sensor_msgs</depend>
+  <depend>visualization_msgs</depend>
+  <depend>eigen</depend>
+  <exec_depend>launch_ros</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+  <depend>tf2_ros</depend>
+  <depend>diagnostic_msgs</depend>
+  <test_depend>nav_msgs</test_depend>
+  <test_depend>nav2_costmap_2d</test_depend>
+  <test_depend>rclpy</test_depend>
+  <depend>geometry_msgs</depend>
+  <depend>tf2</depend>
+  <depend>rcl_interfaces</depend>
+  <exec_depend>launch</exec_depend>
+  <test_depend>tf2_ros_py</test_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>
