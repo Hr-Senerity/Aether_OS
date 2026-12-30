@@ -33,7 +33,7 @@ out = {}
 state = []
 node.create_subscription(DiagnosticArray, '/diagnostics',
     lambda a: state.extend(s.message for s in a.status if s.name == 'aether/terrain_perception'), 10)
-keys = ['points_aligned', 'obstacle_points', 'drop_points', 'ramp_points', 'down_points', 'unknown_points']
+keys = ['points_aligned', 'obstacle_points', 'drop_points', 'ramp_points', 'down_points', 'unknown_points', 'nav_clear', 'nav_marks']
 for k in keys:
     node.create_subscription(PointCloud2, '/perception/' + k, lambda m, k=k: out.update({k:m}), qos)
 
@@ -109,6 +109,8 @@ for deg in [0,5,12,15,-12,-15]:
     if abs(deg)>=10:
         k='ramp_points' if deg>0 else 'down_points'
         assert out[k].width > .95*out['points_aligned'].width
+        assert out['nav_clear'].width >= out[k].width
+        assert not out['nav_marks'].width
 for h in [.05,.065,.18]:
     for edge in (1.,1.02,1.04,1.06,1.08):
         risk,drop = send('drop'+str(h)+'@'+str(edge),

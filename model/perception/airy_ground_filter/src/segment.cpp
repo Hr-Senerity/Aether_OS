@@ -18,6 +18,7 @@ constexpr double rad=3.141592653589793/180;
 enum Label {GROUND,RAMP,OBSTACLE,UNKNOWN,STEEP,STEP,DOWN,STEEP_DOWN,DROP};
 struct P {float x,y,z;};
 #include "curb.hpp"
+#include "nav_clear.hpp"
 struct Cell {
   std::vector<int> ids;
   P low{};
@@ -27,7 +28,7 @@ struct Cell {
 };
 
 // Least squares centered on the local support, restricted to non-collinear samples.
-bool plane(Cell& c,const std::vector<P>& v,double err){
+bool plane(Cell& c,const std::vector<P>& v,double err,double min_ratio=.012){
   if(v.size()<4) return false;
   double x=0,y=0,z=0;
   for(auto p:v){x+=p.x;y+=p.y;z+=p.z;}
@@ -38,7 +39,7 @@ bool plane(Cell& c,const std::vector<P>& v,double err){
     xx+=u*u;xy+=u*w;yy+=w*w;xz+=u*(p.z-z);yz+=w*(p.z-z);
   }
   double det=xx*yy-xy*xy;
-  if(det<1e-12 || det<0.012*(xx+yy)*(xx+yy))return false;
+  if(det<1e-12 || det<min_ratio*(xx+yy)*(xx+yy))return false;
   c.a=(xz*yy-yz*xy)/det;c.b=(yz*xx-xz*xy)/det;
   c.h=z+c.a*(c.x-x)+c.b*(c.y-y);
   double ss=0;
@@ -163,6 +164,8 @@ static double referenceDepth(const std::vector<P>& pts,const std::vector<double>
   return consistent>=3 && consistent*2>int(diffs.size()) && depth>0 ? depth : NAN;
 }
 class Segment: public rclcpp::Node {
+  tf2_ros::Buffer nav_tf{get_clock()};
+  tf2_ros::TransformListener nav_listener{nav_tf,this,true};
   CurbDetector curb;
   double marker_time=-1,marker_grade=0;
   double shelf_time=-1,shelf_end=0;
@@ -338,13 +341,12 @@ class Segment: public rclcpp::Node {
     // Group only lateral fallback returns into narrow longitudinal strips.
     std::map<int,std::vector<const uint8_t*>> strips;
     const bool nav=nav_marks->get_subscription_count()>0;
+    const bool need_marks=nav || send_rays;
     // Keep rear, lateral and unclassified returns within the Track body-height band.
     auto fallback=[&](const P& p,const uint8_t* ptr){
-      if(nav && std::isfinite(p.x) && std::isfinite(p.y) &&
+      if(need_marks && std::isfinite(p.x) && std::isfinite(p.y) &&
          p.z>=base+.05 && p.z<=(p.x>0 ? zmax : base+.50)){
-        if(std::abs(p.y)>=w && std::abs(p.y)<6 && p.x>0 && p.x<6)
-          strips[int(std::floor(p.y/.10))].push_back(ptr);
-        else marks.data.insert(marks.data.end(),ptr,ptr+m.point_step);
+        marks.data.insert(marks.data.end(),ptr,ptr+m.point_step);
       }
     };
     pts.reserve(size_t(m.width)*m.height);raw.reserve(pts.capacity());
@@ -352,6 +354,12 @@ class Segment: public rclcpp::Node {
       auto ptr=m.data.data()+r*m.row_step+j*m.point_step;
       P p;std::memcpy(&p,ptr,12);
       if(!(p.x>=xmin && p.x<xmax && p.y>=-w && p.y<w && p.z>=zmin && p.z<=zmax)){
+        // Only outside the ROI. Never reinterpret an in-ROI UNKNOWN as ground.
+        if(need_marks && p.x>0 && p.x<6 && std::abs(p.y)>=w && std::abs(p.y)<6 &&
+           p.z>=zmin && p.z<=zmax){
+          strips[int(std::floor(p.y/.10))].push_back(ptr);
+          continue;
+        }
         fallback(p,ptr);
         if(send_rays && std::isfinite(p.x) && std::isfinite(p.y) &&
            std::abs(p.z-base)<.025 && std::hypot(p.x,p.y)<6)
@@ -715,7 +723,7 @@ class Segment: public rclcpp::Node {
             grid.data.insert(grid.data.end(),raw[j],raw[j]+m.point_step);
             grid.data.push_back(label==OBSTACLE && !uncertain_edge && !blocked[id]);
           }
-          if(nav)marks.data.insert(marks.data.end(),raw[j],raw[j]+m.point_step);
+          if(need_marks)marks.data.insert(marks.data.end(),raw[j],raw[j]+m.point_step);
         }
         else if(label==UNKNOWN){
             fallback(p,raw[j]);
@@ -732,7 +740,8 @@ class Segment: public rclcpp::Node {
             }
         }else if(label==GROUND || label==RAMP || label==DOWN){
           if(emit_clear)clear.data.insert(clear.data.end(),raw[j],raw[j]+m.point_step);
-          if(send_rays && p.z>=base-.05 && p.z<=base+.50){
+          // The connected surface can rise or fall well outside the chassis band.
+          if(send_rays){
             rays.data.insert(rays.data.end(),raw[j],raw[j]+m.point_step);
             if(std::abs(p.z-base)<.015){
               auto& x=near_floor[int(std::floor(p.y/.05))];
@@ -847,35 +856,65 @@ class Segment: public rclcpp::Node {
       if(i==9?debug:send[i])pubs[i]->publish(o);
     }
     risk.row_step=risk.data.size();risk.width=risk.row_step/risk.point_step;
-    // Fit each contiguous run of 5 cm minima independently. A vertical
-    // return above a supported road remains an obstacle even in the same bin.
-    for(auto& entry:strips){
-      struct Bin {double x=0,z=1e9; bool road=false;};
-      std::array<Bin,120> bins{};
-      for(auto ptr:entry.second){
-        P p;std::memcpy(&p,ptr,12);
-        auto& b=bins[int(p.x*20.)];
-        if(p.z-base<b.z){b.x=p.x;b.z=p.z-base;}
+    // Fit lateral strips independently. Use a 2D plane when adjacent strips
+    // support a cross grade, otherwise require a supported longitudinal slope.
+    using Bins=std::array<const uint8_t*,120>;
+    std::map<int,Bins> minima;
+    auto xyz=[](const uint8_t* ptr){P p;std::memcpy(&p,ptr,12);return p;};
+    for(const auto& [key,points]:strips){
+      auto& bins=minima[key];
+      for(auto ptr:points){
+        auto p=xyz(ptr);
+        auto& low=bins[int(p.x*20.)];
+        if(!low || p.z<xyz(low).z)low=ptr;
       }
+    }
+    for(const auto& [key,points]:strips){
+      const auto& bins=minima.at(key);
+      std::array<bool,120> road{};
       for(int i=0;i<120;){
-        if(bins[i].z>1){++i;continue;}
-        int begin=i;
-        double xx=0,xz=0;
-        while(i<120 && bins[i].z<=1){
-          xx+=bins[i].x*bins[i].x;xz+=bins[i].x*bins[i].z;++i;
+        if(!bins[i]){++i;continue;}
+        const int begin=i;
+        while(i<120 && bins[i])++i;
+        if(i-begin<10)continue;
+        std::vector<P> samples;
+        for(int k=key-1;k<=key+1;++k){
+          auto row=minima.find(k);
+          if(row==minima.end())continue;
+          for(int j=begin;j<i;++j)if(row->second[j])samples.push_back(xyz(row->second[j]));
         }
-        if(i-begin<10 || xx<=0)continue;
-        const double k=xz/xx;
-        if(k<std::tan(cfg["ramp_deg"]*rad) || k>std::tan(cfg["max_slope_deg"]*rad))continue;
-        bool ok=true;
-        for(int j=begin;j<i;j++)if(std::abs(bins[j].z-k*bins[j].x)>.012)ok=false;
-        if(ok)for(int j=begin;j<i;j++)bins[j].road=true;
+        Cell fit;
+        if(!plane(fit,samples,.012,.0001)){
+          // A single narrow strip cannot establish a transverse grade.
+          if(samples.size()!=size_t(i-begin))continue;
+          double x=0,z=0,xx=0,xz=0;
+          for(auto p:samples){x+=p.x;z+=p.z;xx+=p.x*p.x;xz+=p.x*p.z;}
+          const double n=samples.size(),den=n*xx-x*x;
+          if(den<1e-6)continue;
+          fit.a=(n*xz-x*z)/den;fit.b=0;fit.h=(z-fit.a*x)/n;
+        }
+        const double grade=std::hypot(fit.a,fit.b);
+        if(grade<ramp || grade>slope || std::abs(fit.b)>cross ||
+           std::abs(fit.at(0,0)-base)>cfg["seed_tolerance_m"])continue;
+        if(std::any_of(samples.begin(),samples.end(),[&](P p){
+          return std::abs(p.z-fit.at(p.x,p.y))>.012;
+        }))continue;
+        std::fill(road.begin()+begin,road.begin()+i,true);
       }
-      for(auto ptr:entry.second){
-        P p;std::memcpy(&p,ptr,12);
-        const auto& b=bins[int(p.x*20.)];
-        if(!b.road || p.z-base>b.z+.02)
+      for(auto ptr:points){
+        auto p=xyz(ptr);
+        const int j=int(p.x*20.);
+        if(road[j] && p.z-xyz(bins[j]).z>.02){
+          // Above a descending road can still be below the robot origin.
           marks.data.insert(marks.data.end(),ptr,ptr+m.point_step);
+        }else if(road[j]){
+          if(send_rays && std::hypot(p.x,p.y)<6)
+            rays.data.insert(rays.data.end(),ptr,ptr+m.point_step);
+        }else{
+          fallback(p,ptr);
+          if(send_rays && std::abs(p.z-base)<.025 && std::hypot(p.x,p.y)<6)
+            rays.data.insert(rays.data.end(),ptr,ptr+m.point_step);
+        }
       }
     }
     hazards->publish(risk);
@@ -890,6 +929,7 @@ class Segment: public rclcpp::Node {
         if(it!=near_floor.end() && p.x>it->second && p.x-it->second<=.201)
           rays.data.insert(rays.data.end(),ptr,ptr+m.point_step);
       }
+      mask_occluded(rays,marks,nav_tf);
       rays.row_step=rays.data.size();rays.width=rays.row_step/rays.point_step;
       nav_clear->publish(rays);
     }

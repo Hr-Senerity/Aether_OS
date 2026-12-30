@@ -13,6 +13,8 @@
   <exec_depend>ament_index_python</exec_depend>
   <depend>tf2_ros</depend>
   <depend>diagnostic_msgs</depend>
+  <test_depend>nav_msgs</test_depend>
+  <test_depend>nav2_costmap_2d</test_depend>
   <test_depend>rclpy</test_depend>
   <depend>geometry_msgs</depend>
   <depend>tf2</depend>
