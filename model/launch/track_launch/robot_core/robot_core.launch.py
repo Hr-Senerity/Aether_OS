@@ -33,6 +33,23 @@ def standby(context):
     ]
 
 
+def terrain_actions():
+    # Optional observer only. Never register it as a critical Core process.
+    if os.environ.get('AETHER_TERRAIN_ENABLED', '0') != '1':
+        return []
+    try:
+        entry = get_package_share_path('airy_ground_filter') / 'launch' / 'terrain.launch.py'
+        if not entry.is_file():
+            raise FileNotFoundError(entry)
+    except (LookupError, OSError) as exc:
+        return [LogInfo(msg=f'[terrain] optional launch unavailable: {exc}')]
+    return [ExecuteProcess(
+        cmd=['ros2', 'launch', 'airy_ground_filter', 'terrain.launch.py', 'input_mode:=filtered'],
+        name='airy_ground_filter_terrain', output='screen',
+        on_exit=[LogInfo(msg='[terrain] observer exited; Core lifecycle unchanged')],
+    )]
+
+
 def generate_launch_description():
     identity = os.environ.get('AETHER_GATEWAY_IDENTITY')
     if not identity:
@@ -158,4 +175,5 @@ def generate_launch_description():
         actions.append(LogInfo(msg=f'{name}: {mode}'))
         if mode == 'auto':
             actions.extend(supervise(name))
+    actions.extend(terrain_actions())
     return LaunchDescription(actions)

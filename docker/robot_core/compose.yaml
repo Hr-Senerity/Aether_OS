@@ -15,6 +15,8 @@ services:
     security_opt: [no-new-privileges:true]
     network_mode: host
     environment:
+      AETHER_TERRAIN_GRID: "${AETHER_TERRAIN_GRID:-0}"
+      AETHER_TERRAIN_ENABLED: "${AETHER_TERRAIN_ENABLED:-0}"
       AETHER_VEHICLE_TYPE: "${AETHER_VEHICLE_TYPE-track}"
       AETHER_LIDAR_HOST_INTERFACE: "${AETHER_LIDAR_HOST_INTERFACE:-}"
       AETHER_LIDAR_MODEL: "${AETHER_LIDAR_MODEL-rs_airy}"

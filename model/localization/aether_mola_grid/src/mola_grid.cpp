@@ -1,6 +1,8 @@
 #include "aether_mola_grid/mola_grid.hpp"
 
 #include <algorithm>
+#include <limits>
+#include "aether_mola_grid/terrain_cells.hpp"
 #include <cmath>
 #include <cstdlib>
 #include <new>
@@ -68,9 +70,25 @@ MolaGrid::MolaGrid()
   map_time_ = now();
   publisher_ = create_publisher<Grid>(
     parameter("map_topic", std::string("/map")), rclcpp::QoS(1).reliable().transient_local());
-  subscriber_ = create_subscription<Cloud>(
-    parameter("scan_topic", std::string("/lidar_odometry/deskewed_scan_points")),
-    rclcpp::QoS(1).best_effort(), [this](Cloud::ConstSharedPtr scan) {on_scan(std::move(scan));});
+  terrain_ = parameter("terrain_input", false);
+  if (terrain_) {
+    limits_.max_points = parameter("terrain_max_points", int64_t{100000});
+    limits_.validate();
+    const auto risk = parameter("obstacle_topic", std::string("/perception/grid_marks"));
+    const auto clear = parameter("traversable_topic", std::string("/perception/traversable_points"));
+    const auto qos = rclcpp::SensorDataQoS();
+    subscriber_ = create_subscription<Cloud>(
+      risk, qos, [this](Cloud::ConstSharedPtr msg) {on_scan(std::move(msg));});
+    clear_sub_ = create_subscription<Cloud>(
+      clear, qos, [this](Cloud::ConstSharedPtr msg) {on_scan(std::move(msg), true);});
+    if (std::string(subscriber_->get_topic_name()) == clear_sub_->get_topic_name()) {
+      throw std::invalid_argument("Terrain inputs must resolve to distinct topics");
+    }
+  } else {
+    subscriber_ = create_subscription<Cloud>(
+      parameter("scan_topic", std::string("/lidar_odometry/deskewed_scan_points")),
+      rclcpp::QoS(1).best_effort(), [this](Cloud::ConstSharedPtr scan) {on_scan(std::move(scan));});
+  }
   const auto period = [](double hz) {
       return std::chrono::duration_cast<std::chrono::nanoseconds>(Seconds(1.0 / hz));
     };
@@ -103,7 +121,7 @@ MolaGrid::MolaGrid()
   publish_locked();
 }
 
-void MolaGrid::on_scan(Cloud::ConstSharedPtr message)
+void MolaGrid::on_scan(Cloud::ConstSharedPtr message, bool clear)
 {
   const auto & stamp_msg = message->header.stamp;
   if (stamp_msg.sec < 0 || stamp_msg.nanosec >= 1000000000 ||
@@ -118,8 +136,31 @@ void MolaGrid::on_scan(Cloud::ConstSharedPtr message)
   {
     return;
   }
+  Cloud::ConstSharedPtr ground;
+  if (terrain_) {
+    // An empty companion is meaningful; a missing companion must never clear a cell.
+    if (message->header.frame_id != "terrain_level" || message->height != 1 ||
+      message->point_step != (clear ? 26u : 27u) || message->is_bigendian ||
+      message->row_step != static_cast<uint64_t>(message->width) * message->point_step ||
+      message->data.size() != message->row_step || stamp <= 0)
+    {
+      return;
+    }
+    if (!clear && (message->fields.empty() || message->fields.back().name != "grid_role" ||
+      message->fields.back().offset != 26 || message->fields.back().datatype != 2 ||
+      message->fields.back().count != 1)) {return;}
+    auto & pair = pairs_[stamp];
+    (clear ? pair.clear : pair.risk) = std::move(message);
+    if (!pair.clear || !pair.risk) {
+      while (pairs_.size() > 5) {pairs_.erase(pairs_.begin());}
+      return;
+    }
+    message = std::move(pair.risk);
+    ground = std::move(pair.clear);
+    pairs_.erase(pairs_.begin(), pairs_.upper_bound(stamp));
+  }
   pending_scan_ = Scan{std::move(message), stamp,
-    Clock::now() + std::chrono::duration_cast<Clock::duration>(Seconds(tf_wait_s_)), epoch_};
+    Clock::now() + std::chrono::duration_cast<Clock::duration>(Seconds(tf_wait_s_)), epoch_, std::move(ground)};
 }
 
 void MolaGrid::process_scan()
@@ -163,17 +204,40 @@ void MolaGrid::process_scan()
 
   forget_scan();
   Evidence evidence;
+  std::vector<size_t> objects, permanent, gaps;
   std::optional<Geometry> next;
   try {
+    // Never subsample away a conflict and then clear its obstacle.
+    if (scan->clear && uint64_t(scan->message->width) + scan->clear->width >
+      static_cast<uint64_t>(limits_.max_points))
+    {
+      throw std::invalid_argument("Terrain pair exceeds terrain_max_points");
+    }
     auto points = read_xyz(*scan->message, limits_.max_points);
     if (transform) {
       transform_points(points, *transform);
     }
     const auto & p = sensor.translation;
     const Point origin{p.x, p.y, p.z};
-    next = live_geometry(current, limits_, origin, points);
-    if (next) {
-      evidence = scan_evidence(*next, limits_, origin, points);
+    if (scan->clear) {
+      auto ground = read_xyz(*scan->clear, limits_.max_points);
+      if (transform) {transform_points(ground, *transform);}
+      // Classification already accounts for local ground height, including below-map drops.
+      auto bounds = limits_;
+      bounds.min_height = std::numeric_limits<double>::lowest();
+      bounds.max_height = std::numeric_limits<double>::max();
+      const auto risk_count = points.size();
+      points.insert(points.end(), ground.begin(), ground.end());
+      next = live_geometry(current, bounds, origin, points);
+      if (next) {
+        terrain_cells(*next, bounds, origin, points, risk_count, evidence,
+          scan->message->data.data(), &objects, &permanent, &gaps);
+      }
+    } else {
+      next = live_geometry(current, limits_, origin, points);
+      if (next) {
+        evidence = scan_evidence(*next, limits_, origin, points);
+      }
     }
   } catch (const std::exception & error) {
     RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Skipped grid scan: %s", error.what());
@@ -194,6 +258,9 @@ void MolaGrid::process_scan()
   if (!seeded_ || geometry_ != *next) {
     try {
       auto resized = seeded_ ? retain_cells(geometry_, cells_, *next) : Cells(next->size(), unknown);
+      if (terrain_) {
+        ordinary_ = seeded_ ? retain_cells(geometry_, ordinary_, *next) : Cells(next->size(), 0);
+      }
       geometry_ = *next;
       cells_ = std::move(resized);
       seeded_ = true;
@@ -203,6 +270,18 @@ void MolaGrid::process_scan()
         "Unable to expand live grid; preserving previous grid");
       return;
     }
+  }
+  if (terrain_) {
+    for (auto i : gaps) {
+      if (i < cells_.size() && i < ordinary_.size() && ordinary_[i] == 1 && cells_[i] == occupied) {
+        cells_[i] = free_cell;
+        ordinary_[i] = 0;
+        dirty_ = true;
+      }
+    }
+    for (auto i : evidence.free) {ordinary_[i] = 0;}
+    for (auto i : objects) {if (ordinary_[i] != 2) {ordinary_[i] = 1;}}
+    for (auto i : permanent) {ordinary_[i] = 2;}
   }
   for (const auto i : evidence.free) {
     dirty_ |= cells_[i] != free_cell;
@@ -241,6 +320,7 @@ void MolaGrid::publish_locked()
 
 void MolaGrid::discard_scans_locked()
 {
+  pairs_.clear();
   ++epoch_;
   pending_scan_.reset();
 }
@@ -249,6 +329,7 @@ void MolaGrid::replace_grid_locked(Geometry geometry, Cells cells, bool frozen)
 {
   discard_scans_locked();
   geometry_ = geometry;
+  ordinary_.clear();
   cells_ = std::move(cells);
   seeded_ = false;
   frozen_ = frozen;
